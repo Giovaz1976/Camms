@@ -424,7 +424,9 @@ diseñó así.
 - `Decoder.HardwareAcceleration` - `"any"` (default de VLC) / `"d3d11va"` / `"dxva2"` / `"none"`
 - `Decoder.Threads` - Hilos del decodificador POR STREAM, no compartidos entre MediaPlayers
 - `Audio.DisableWhenMuted` - Abre los paneles muteados con `:no-audio` (quita el audio como
-  reloj maestro, no solo ahorra CPU)
+  reloj maestro, no solo ahorra CPU). **Default `false`**: verificado con hardware real que
+  puede dejar el stream colgado en silencio sin disparar ningún error detectable — ver
+  `LATENCY_TUNING.md`. Activar solo si se confirma que la cámara en cuestión lo tolera.
 - `Quality.AutoByLayout` / `SubStreamWhenCamerasAtLeast` - Con cuántas cámaras activas se pasa
   automáticamente al sub-stream SD
 - `Quality.PopOutUsesMainStream` - Un video despegado a su propia ventana siempre usa HD

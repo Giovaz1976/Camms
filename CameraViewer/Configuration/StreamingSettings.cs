@@ -64,8 +64,14 @@ namespace CameraViewer.Configuration
         /// <summary>
         /// Si true, los paneles muteados se abren con ":no-audio" — elimina el audio como
         /// reloj maestro del stream (no solo ahorra CPU). Desmutear implica reconectar esa celda.
+        /// Default false: verificado con hardware real (cámara V380) que ":no-audio" puede dejar
+        /// el stream colgado en silencio — MediaPlayer reporta "Playing" pero no llega NINGÚN
+        /// frame y "EncounteredError" nunca se dispara, así que no hay forma de detectarlo ni
+        /// recuperarse automáticamente (a diferencia del fallback SD→HD, que sí ve el error).
+        /// Activar solo si se confirma que la cámara en cuestión tolera que el cliente no haga
+        /// SETUP de la pista de audio que anuncia en el SDP.
         /// </summary>
-        public bool DisableWhenMuted { get; set; } = true;
+        public bool DisableWhenMuted { get; set; } = false;
 
         /// <summary>
         /// Si false (default), se aplica "--no-audio-time-stretch" globalmente: desactiva la

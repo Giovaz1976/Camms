@@ -41,8 +41,14 @@ el retraso no venía de ahí. Las causas reales, de mayor a menor impacto:
    explícitamente (`ClockJitterMs`, 200 ms en el preset Balanced).
 2. **El audio era el reloj maestro del stream.** Aunque todos los paneles arrancan muteados,
    `MediaPlayer.Mute` solo silencia — no quita la salida de audio (`aout`), y en VLC 3 el audio
-   manda el reloj si existe. Ahora los paneles muteados se abren con `:no-audio`
-   (`Audio.DisableWhenMuted`), lo que además ahorra CPU al no decodificar audio que nadie oye.
+   manda el reloj si existe. La opción `:no-audio` por-stream (`Audio.DisableWhenMuted`) elimina
+   ese reloj maestro, pero **se verificó con hardware real que es riesgosa**: con una cámara V380
+   real, `:no-audio` dejó el stream colgado en silencio — `MediaPlayer` reportaba "Playing" pero
+   nunca llegaba un solo frame, y `EncounteredError` nunca se disparaba, así que no hay forma de
+   detectarlo ni recuperarse automáticamente. Causa probable: la cámara anuncia audio en su SDP
+   y espera que el cliente haga `SETUP` de esa pista antes de aceptar `PLAY`; si el cliente omite
+   el audio, el servidor RTSP embebido se queda esperando. **Por eso el default es `false`** —
+   actívala solo si confirmaste que tu cámara específica tolera esto.
 3. **`:sout-keep` en la grabación.** Esa opción le pedía a VLC mantener viva la cadena de `sout`
    entre medias; como el `MediaPlayer` se reutiliza al parar una grabación, el stream "en vivo"
    podía seguir pasando por `sout display` + `sout-mux-caching` (1500 ms por defecto) hasta cerrar
