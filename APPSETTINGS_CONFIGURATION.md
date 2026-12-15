@@ -47,11 +47,27 @@ Se ha implementado configuración centralizada usando `appsettings.json` para Ca
     "RetryDelay": 1000
   },
   "Streaming": {
-    "CachingMs": 300,
-    "NetworkCachingMs": 1000,
-    "EnableHardwareDecoding": true,
-    "PreferredCodec": "h264",
-    "BufferSize": 8192
+    "ActivePreset": "Balanced",
+    "Presets": {
+      "LowLatency": { "NetworkCachingMs": 50, "LiveCachingMs": 50, "ClockJitterMs": 0, "ClockSynchro": -1 },
+      "Balanced": { "NetworkCachingMs": 150, "LiveCachingMs": 150, "ClockJitterMs": 200, "ClockSynchro": -1 },
+      "Smooth": { "NetworkCachingMs": 500, "LiveCachingMs": 500, "ClockJitterMs": 1000, "ClockSynchro": -1 }
+    },
+    "Transport": { "UseTcp": true },
+    "Decoder": { "HardwareAcceleration": "any", "Threads": 1, "FastDecode": true, "HurryUp": true },
+    "VideoOutput": { "Module": "direct3d11" },
+    "Audio": { "DisableWhenMuted": true, "TimeStretch": false },
+    "Quality": {
+      "AutoByLayout": true,
+      "SubStreamWhenCamerasAtLeast": 2,
+      "PopOutUsesMainStream": true,
+      "FallbackToMainIfSubFails": true,
+      "V380UrlTemplate": "rtsp://{credentials}{ip}/live/ch00_{channel}",
+      "MainChannel": 0,
+      "SubChannel": 1
+    },
+    "Recording": { "SoutMuxCachingMs": 500 },
+    "Diagnostics": { "VlcVerbosity": 0, "ShowStatsInStatusBar": false, "StatsPollMs": 1000 }
   },
   "PTZ": {
     "DefaultSpeed": 50,
@@ -124,16 +140,13 @@ public class CameraSettings
 ```
 
 #### StreamingSettings.cs
-```csharp
-public class StreamingSettings
-{
-    public int CachingMs { get; set; } = 300;
-    public int NetworkCachingMs { get; set; } = 1000;
-    public bool EnableHardwareDecoding { get; set; } = true;
-    public string PreferredCodec { get; set; } = "h264";
-    public int BufferSize { get; set; } = 8192;
-}
-```
+Reescrito para resolver por qué el video iba ~1s por detrás del tiempo real — las 5 propiedades
+originales (`CachingMs`, `NetworkCachingMs`, `EnableHardwareDecoding`, `PreferredCodec`,
+`BufferSize`) se bindeaban pero nunca se leían en ningún lado; ver `LATENCY_TUNING.md` para el
+diagnóstico completo. Ahora `StreamingSettings` tiene `Presets` (caching/jitter por nombre),
+`Transport`, `Decoder`, `VideoOutput`, `Audio`, `Quality` (HD/SD automático por nº de cámaras) y
+`Recording`/`Diagnostics`. Lo consumen tres clases en `Implementation/Streaming/`:
+`StreamOptionsBuilder`, `RtspUrlBuilder` y `StreamQualityPolicy` (inyectadas en `MainWindow`).
 
 ---
 
@@ -398,14 +411,26 @@ public OnvifDiscovery(OnvifDiscoverySettings settings)
 
 ### Streaming
 
-**Propósito**: Configuración de streaming de video
+**Propósito**: Latencia/buffering de LibVLC y calidad (HD/SD) automática por nº de cámaras
+activas. Ver `LATENCY_TUNING.md` para el detalle de qué causaba ~1s de retraso y por qué se
+diseñó así.
 
 **Propiedades**:
-- `CachingMs` - Caché de VLC
-- `NetworkCachingMs` - Caché de red
-- `EnableHardwareDecoding` - Usar decodificación por hardware
-- `PreferredCodec` - Codec preferido (h264, h265)
-- `BufferSize` - Tamaño del buffer
+- `ActivePreset` - Nombre del preset activo en `Presets` (`LowLatency` / `Balanced` / `Smooth`)
+- `Presets.<nombre>.NetworkCachingMs` / `LiveCachingMs` - Buffer de red/live en ms
+- `Presets.<nombre>.ClockJitterMs` - Techo de delay adaptativo del reloj de entrada por encima
+  del caching (el default de VLC es 5000ms — la causa principal de latencia no explicada)
+- `Transport.UseTcp` - RTSP sobre TCP (evita pérdida, añade head-of-line blocking)
+- `Decoder.HardwareAcceleration` - `"any"` (default de VLC) / `"d3d11va"` / `"dxva2"` / `"none"`
+- `Decoder.Threads` - Hilos del decodificador POR STREAM, no compartidos entre MediaPlayers
+- `Audio.DisableWhenMuted` - Abre los paneles muteados con `:no-audio` (quita el audio como
+  reloj maestro, no solo ahorra CPU)
+- `Quality.AutoByLayout` / `SubStreamWhenCamerasAtLeast` - Con cuántas cámaras activas se pasa
+  automáticamente al sub-stream SD
+- `Quality.PopOutUsesMainStream` - Un video despegado a su propia ventana siempre usa HD
+- `Quality.FallbackToMainIfSubFails` - Si el sub-stream SD falla (cámara ONVIF sin ese canal),
+  reintenta con HD en vez de dejar la celda negra
+- `Quality.V380UrlTemplate` / `MainChannel` / `SubChannel` - Plantilla de la URL RTSP directa
 
 ---
 
@@ -428,7 +453,8 @@ public OnvifDiscovery(OnvifDiscoverySettings settings)
 **Propiedades**:
 - `AutoRefreshInterval` - Intervalo de auto-refresh
 - `MaxCamerasPerRow` - Cámaras por fila en grid
-- `DefaultQuality` - Calidad por defecto
+- `DefaultQuality` - **No se lee en código** (duplicado muerto de `Streaming.Quality`, que sí es
+  el que decide HD/SD realmente — ver esa sección)
 - `ShowDebugInfo` - Mostrar info de debug
 
 ---

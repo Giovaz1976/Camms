@@ -71,10 +71,10 @@
                             Click="BtnRecord_Click"
                             ToolTip="Start/Stop recording"/>
                     
-                    <Button x:Name="BtnQuality" Content="⚙️ HD" 
-                            Width="70" Height="35" Margin="5" 
+                    <Button x:Name="BtnQuality" Content="⚙️ Auto"
+                            Width="70" Height="35" Margin="5"
                             Click="BtnQuality_Click"
-                            ToolTip="Toggle stream quality (HD/SD)"/>
+                            ToolTip="Stream quality: Auto (HD with 1 camera, SD with several) / HD / SD. Click to cycle."/>
                     
                     <TextBlock x:Name="TxtStatus" Text="Ready" VerticalAlignment="Center"
                                Margin="15,0,0,0" Foreground="White" FontSize="14"/>

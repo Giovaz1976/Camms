@@ -14,6 +14,8 @@ using CameraViewer.Implementation.Discovery;
 using CameraViewer.Implementation.Logging;
 using CameraViewer.Implementation.Network;
 using CameraViewer.Implementation.Parsing;
+using CameraViewer.Implementation.Streaming;
+using CameraViewer.Interfaces.Streaming;
 using CameraViewer.Services;
 
 namespace CameraViewer
@@ -80,6 +82,11 @@ namespace CameraViewer
             services.AddSingleton<IOnvifMessageBuilder, OnvifSoapMessageBuilder>();
             services.AddSingleton<IOnvifResponseParser, OnvifResponseParser>();
             services.AddSingleton<ISdpParser, SdpParser>();
+
+            // ===== Streaming (latencia / calidad por layout) =====
+            services.AddSingleton<IStreamOptionsBuilder, StreamOptionsBuilder>();
+            services.AddSingleton<IRtspUrlBuilder, RtspUrlBuilder>();
+            services.AddSingleton<IStreamQualityPolicy, StreamQualityPolicy>();
 
             // ===== Audio (two-way / backchannel) =====
             services.AddSingleton<IRtspAuthenticator, RtspDigestAuthenticator>();

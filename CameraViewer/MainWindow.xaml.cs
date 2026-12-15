@@ -10,6 +10,8 @@ using System.Windows.Input;
 using System.Windows.Media;
 using LibVLCSharp.Shared;
 using LibVLCSharp.WPF;
+using CameraViewer.Configuration;
+using CameraViewer.Interfaces.Streaming;
 using CameraViewer.Models;
 using CameraViewer.Services;
 using CameraViewer.ViewModels;
@@ -24,11 +26,17 @@ namespace CameraViewer
         private readonly OnvifPtzService _ptzService;
         private readonly TwoWayAudioService _twoWayAudio;
         private readonly MainViewModel _viewModel;
+        private readonly StreamingSettings _streamingSettings;
+        private readonly IStreamOptionsBuilder _optionsBuilder;
+        private readonly IRtspUrlBuilder _urlBuilder;
+        private readonly IStreamQualityPolicy _qualityPolicy;
         private LibVLC? _libVLC;
         private List<CameraView> _cameraViews = new List<CameraView>();
         private int _currentLayout = 1; // 1, 2, 4, or 9
         private CancellationTokenSource? _scanCancellationTokenSource;
-        private StreamQuality _globalStreamQuality = StreamQuality.Main; // HD por defecto
+        // null = Auto (decide HD/SD según el nº de cámaras activas vía _qualityPolicy); si no,
+        // es un override manual del usuario desde BtnQuality_Click.
+        private StreamQuality? _manualQualityOverride = null;
         private CameraInfo? _activePtzCamera; // Cámara actualmente controlada por PTZ
         private bool _isDarkTheme = true; // Tema actual (false = normal, true = oscuro). Oscuro por defecto.
         private Point _cameraDragStartPoint; // Para iniciar drag desde la lista de cámaras
@@ -45,7 +53,11 @@ namespace CameraViewer
             OnvifDiscovery onvifDiscovery,
             OnvifPtzService ptzService,
             TwoWayAudioService twoWayAudio,
-            MainViewModel viewModel)
+            MainViewModel viewModel,
+            StreamingSettings streamingSettings,
+            IStreamOptionsBuilder optionsBuilder,
+            IRtspUrlBuilder urlBuilder,
+            IStreamQualityPolicy qualityPolicy)
         {
             InitializeComponent();
 
@@ -55,6 +67,10 @@ namespace CameraViewer
             _ptzService = ptzService ?? throw new ArgumentNullException(nameof(ptzService));
             _twoWayAudio = twoWayAudio ?? throw new ArgumentNullException(nameof(twoWayAudio));
             _viewModel = viewModel ?? throw new ArgumentNullException(nameof(viewModel));
+            _streamingSettings = streamingSettings ?? throw new ArgumentNullException(nameof(streamingSettings));
+            _optionsBuilder = optionsBuilder ?? throw new ArgumentNullException(nameof(optionsBuilder));
+            _urlBuilder = urlBuilder ?? throw new ArgumentNullException(nameof(urlBuilder));
+            _qualityPolicy = qualityPolicy ?? throw new ArgumentNullException(nameof(qualityPolicy));
             
             // Set DataContext for MVVM binding
             DataContext = _viewModel;
@@ -72,27 +88,13 @@ namespace CameraViewer
 
         private void Window_Loaded(object sender, RoutedEventArgs e)
         {
-            // Inicializar LibVLC con configuración balanceada para baja latencia
+            // Inicializar LibVLC. Las opciones salen de IStreamOptionsBuilder (configurable vía
+            // appsettings.json, sección Streaming) en vez de un array fijo aquí: ver
+            // StreamOptionsBuilder.BuildInstanceOptions. Este array es el "respaldo" de instancia;
+            // StartCamera añade además opciones por-Media (BuildMediaOptions) sobre cada stream.
             Core.Initialize();
-            
-            var options = new string[]
-            {
-                "--network-caching=50",          // Buffer mínimo pero estable (50ms)
-                "--rtsp-tcp",                    // RTSP sobre TCP (más estable)
-                "--live-caching=50",             // Cache mínimo para live
-                "--avcodec-hurry-up",            // Decodificación rápida
-                "--avcodec-fast",                // Codec rápido
-                "--avcodec-threads=2",           // Threads reducidos para múltiples streams
-                "--drop-late-frames",            // Descartar frames tardíos
-                "--skip-frames",                 // Saltar frames si es necesario
-                "--vout=direct3d11",             // Aceleración por hardware
-                // Opciones de audio
-                "--audio-desync=0",              // Sincronización de audio
-                "--audio-time-stretch",          // Ajuste de tiempo de audio
-                "--audio-resampler=soxr"         // Resampler de alta calidad
-            };
-            
-            _libVLC = new LibVLC(options);
+
+            _libVLC = new LibVLC(_optionsBuilder.BuildInstanceOptions());
             SetupGridLayout(_currentLayout);
 
             // Aplicar tema oscuro por defecto al iniciar la ventana
@@ -508,9 +510,9 @@ namespace CameraViewer
             // Iniciar streams para las cámaras seleccionadas
             for (int i = 0; i < selectedCameras.Count && i < _cameraViews.Count; i++)
             {
-                StartCamera(_cameraViews[i], selectedCameras[i]);
+                StartCamera(_cameraViews[i], selectedCameras[i], plannedActiveCount: selectedCameras.Count);
             }
-            
+
             TxtVideoStatus.Text = "";
             TxtConnectionInfo.Text = $"Connected: {selectedCameras.Count} camera(s)";
         }
@@ -622,6 +624,27 @@ namespace CameraViewer
                         var cameraView = new CameraView(new CameraInfo(), mediaPlayer);
                         _cameraViews.Add(cameraView);
                         int panelIndex = _cameraViews.Count - 1;
+
+                        // Fallback automático SD→HD: si el sub-stream falla (p. ej. una cámara
+                        // ONVIF genérica que no sirve /live/ch00_1), reintentar con HD en vez de
+                        // dejar la celda negra. Solo reintenta cuando el último intento fue
+                        // justamente SD — por eso no entra en bucle si luego HD también falla.
+                        mediaPlayer.EncounteredError += (s, e) =>
+                        {
+                            Dispatcher.BeginInvoke(() =>
+                            {
+                                if (_isDisposing)
+                                    return;
+
+                                if (cameraView.LastRequestedQuality == StreamQuality.Sub
+                                    && _streamingSettings.Quality.FallbackToMainIfSubFails
+                                    && !string.IsNullOrEmpty(cameraView.Camera?.Name))
+                                {
+                                    TxtStatus.Text = $"SD no disponible en {cameraView.Camera.Name}, usando HD";
+                                    StartCamera(cameraView, cameraView.Camera, StreamQuality.Main);
+                                }
+                            });
+                        };
 
                         // Texto que ocupa el lugar del video mientras está "despegado" en su propia
                         // ventana (ver popOutButton más abajo, que lo necesita por closure)
@@ -763,7 +786,7 @@ namespace CameraViewer
                 {
                     try
                     {
-                        StartCamera(_cameraViews[i], activeCameras[i]);
+                        StartCamera(_cameraViews[i], activeCameras[i], plannedActiveCount: activeCameras.Count);
                     }
                     catch (Exception ex)
                     {
@@ -781,7 +804,7 @@ namespace CameraViewer
             BtnLayout9.Background = new SolidColorBrush(_currentLayout == 9 ? Color.FromRgb(39, 174, 96) : Color.FromRgb(52, 73, 94));
         }
         
-        private async void StartCamera(CameraView cameraView, CameraInfo camera, StreamQuality? quality = null)
+        private async void StartCamera(CameraView cameraView, CameraInfo camera, StreamQuality? quality = null, int? plannedActiveCount = null)
         {
             // Evita que una llamada "fire-and-forget" en vuelo (p. ej. esperando una respuesta
             // ONVIF que nunca llega) reanude su continuación después de que la ventana ya empezó
@@ -790,18 +813,35 @@ namespace CameraViewer
             if (_isDisposing)
                 return;
 
+            // Token de generación: si otra llamada a StartCamera arranca sobre esta MISMA celda
+            // mientras esta sigue esperando un await de ONVIF, la generación cambia y esta
+            // continuación se descarta en vez de hacer Play() con datos obsoletos.
+            int generation = ++cameraView.StartGeneration;
+
             try
             {
                 cameraView.Camera = camera;
-                
-                // Usar calidad especificada o global
-                var streamQuality = quality ?? _globalStreamQuality;
-                int channel = (int)streamQuality; // 0 = main (HD), 1 = sub (SD)
-                
+
+                // plannedActiveCount lo pasan los call-sites que arrancan varias cámaras en
+                // bucle (ahí _cameraViews todavía no refleja el conteo final mientras el bucle
+                // corre). Los demás call-sites pasan null y se cuenta directamente.
+                int activeCount = plannedActiveCount
+                    ?? _cameraViews.Count(v => !string.IsNullOrEmpty(v.Camera?.Name));
+                bool isPoppedOut = _poppedOutWindows.ContainsKey(cameraView);
+                var streamQuality = quality ?? _qualityPolicy.Resolve(activeCount, isPoppedOut, _manualQualityOverride);
+                cameraView.LastRequestedQuality = streamQuality;
+
                 string rtspUrl;
-                
+
+                if (streamQuality == StreamQuality.Sub)
+                {
+                    // SD se fuerza con la URL V380 directa, ignorando a propósito cualquier
+                    // CustomRtspUrl cacheada desde ONVIF (esa URL apunta siempre al perfil
+                    // principal). Ver IRtspUrlBuilder.
+                    rtspUrl = _urlBuilder.BuildDirectUrl(camera, StreamQuality.Sub);
+                }
                 // Si la cámara tiene URL RTSP personalizada desde ONVIF, usarla
-                if (camera.UseCustomRtspUrl && !string.IsNullOrEmpty(camera.CustomRtspUrl))
+                else if (camera.UseCustomRtspUrl && !string.IsNullOrEmpty(camera.CustomRtspUrl))
                 {
                     rtspUrl = camera.CustomRtspUrl;
                     Console.WriteLine($"Using custom RTSP URL: {rtspUrl}");
@@ -810,21 +850,27 @@ namespace CameraViewer
                 else if (!string.IsNullOrEmpty(camera.Username))
                 {
                     Console.WriteLine($"Attempting to get RTSP URL from ONVIF for {camera.Name}...");
-                    
+
                     // Obtener ProfileToken
                     var profileToken = await _ptzService.GetProfileTokenAsync(camera.IpAddress, camera.Username, camera.Password);
-                    
+
+                    if (generation != cameraView.StartGeneration)
+                        return; // una llamada más nueva sobre esta celda nos dejó obsoletos
+
                     if (!string.IsNullOrEmpty(profileToken))
                     {
                         // Usar credenciales RTSP, o ONVIF como fallback si RTSP está vacío
                         var rtspUser = string.IsNullOrEmpty(camera.RtspUsername) ? camera.Username : camera.RtspUsername;
-                        var rtspPass = string.IsNullOrEmpty(camera.RtspPassword) && string.IsNullOrEmpty(camera.RtspUsername) 
-                            ? camera.Password 
+                        var rtspPass = string.IsNullOrEmpty(camera.RtspPassword) && string.IsNullOrEmpty(camera.RtspUsername)
+                            ? camera.Password
                             : camera.RtspPassword;
-                        
+
                         // Obtener URL RTSP desde ONVIF
                         var onvifRtspUrl = await _ptzService.GetRtspUrlAsync(camera.IpAddress, rtspUser, rtspPass, profileToken);
-                        
+
+                        if (generation != cameraView.StartGeneration)
+                            return;
+
                         if (!string.IsNullOrEmpty(onvifRtspUrl))
                         {
                             // Guardar URL para futuros usos
@@ -837,35 +883,26 @@ namespace CameraViewer
                         {
                             // Fallback a formato V380
                             Console.WriteLine("⚠ Could not get RTSP URL from ONVIF, using V380 format");
-                            string credentials = string.IsNullOrEmpty(camera.RtspPassword) 
-                                ? $"{camera.RtspUsername}:@" 
-                                : $"{camera.RtspUsername}:{camera.RtspPassword}@";
-                            rtspUrl = $"rtsp://{credentials}{camera.IpAddress}/live/ch00_{channel}";
+                            rtspUrl = _urlBuilder.BuildDirectUrl(camera, streamQuality);
                         }
                     }
                     else
                     {
                         // Fallback a formato V380
                         Console.WriteLine("⚠ Could not get ProfileToken, using V380 format");
-                        string credentials = string.IsNullOrEmpty(camera.RtspPassword) 
-                            ? $"{camera.RtspUsername}:@" 
-                            : $"{camera.RtspUsername}:{camera.RtspPassword}@";
-                        rtspUrl = $"rtsp://{credentials}{camera.IpAddress}/live/ch00_{channel}";
+                        rtspUrl = _urlBuilder.BuildDirectUrl(camera, streamQuality);
                     }
                 }
                 else
                 {
                     // Formato V380 por defecto
-                    string credentials = string.IsNullOrEmpty(camera.RtspPassword) 
-                        ? $"{camera.RtspUsername}:@" 
-                        : $"{camera.RtspUsername}:{camera.RtspPassword}@";
-                    rtspUrl = $"rtsp://{credentials}{camera.IpAddress}/live/ch00_{channel}";
+                    rtspUrl = _urlBuilder.BuildDirectUrl(camera, streamQuality);
                 }
-                
+
                 // La ventana pudo haberse empezado a cerrar mientras esperábamos las llamadas
                 // ONVIF de arriba (await). Si ya estamos limpiando recursos, no intentar
                 // reproducir ni mostrar diálogos: _libVLC puede estar disponiéndose o ya en null.
-                if (_isDisposing)
+                if (_isDisposing || generation != cameraView.StartGeneration)
                     return;
 
                 if (_libVLC == null)
@@ -875,6 +912,20 @@ namespace CameraViewer
                 }
 
                 var media = new Media(_libVLC, new Uri(rtspUrl));
+
+                // Opciones por-Media (caching/jitter/hw/threads/no-audio) — ver
+                // IStreamOptionsBuilder. Sin audio = sin aout = sin reloj maestro de audio,
+                // que es el efecto relevante para la latencia (no solo ahorro de CPU).
+                bool withAudio = !cameraView.IsMuted;
+                var mediaOptions = _optionsBuilder.BuildMediaOptions(new StreamOptionsContext
+                {
+                    Quality = streamQuality,
+                    WithAudio = withAudio
+                });
+                foreach (var option in mediaOptions)
+                    media.AddOption(option);
+                cameraView.MediaHasAudio = withAudio;
+
                 cameraView.CurrentMedia = media;
                 cameraView.MediaPlayer.Play(media);
 
@@ -1086,6 +1137,11 @@ namespace CameraViewer
                 cellGrid.Children.Remove(videoView);
                 placeholder.Visibility = Visibility.Visible;
 
+                // Si se sube a HD solo por estar despegada (ver más abajo), hay que volver a la
+                // calidad del grid al re-anclar — se marca aquí para que el handler de Closing,
+                // registrado antes de que eso se decida, pueda consultarlo.
+                bool upgradedToMainStream = false;
+
                 var popupWindow = new Window
                 {
                     Title = cameraView.Camera.Name,
@@ -1126,6 +1182,12 @@ namespace CameraViewer
 
                         if (wasPlayingOnClose)
                             cameraView.MediaPlayer.Play();
+
+                        // Si se había subido a HD solo por estar despegada, volver a la calidad
+                        // que corresponda al grid ahora que _poppedOutWindows.Remove ya corrió
+                        // arriba (la política ya no la ve como popped-out).
+                        if (upgradedToMainStream)
+                            StartCamera(cameraView, cameraView.Camera);
                     }
                     catch (Exception ex)
                     {
@@ -1138,6 +1200,15 @@ namespace CameraViewer
 
                 if (wasPlaying)
                     cameraView.MediaPlayer.Play();
+
+                // Subir a HD si el panel venía en SD: PopOutUsesMainStream pide que un video
+                // despegado a su propia ventana siempre se vea en HD, nunca en el sub-stream
+                // pensado para grids con varias cámaras pequeñas.
+                if (cameraView.LastRequestedQuality == StreamQuality.Sub && _streamingSettings.Quality.PopOutUsesMainStream)
+                {
+                    upgradedToMainStream = true;
+                    StartCamera(cameraView, cameraView.Camera);
+                }
 
                 TxtStatus.Text = "PopOutVideo: ventana flotante mostrada correctamente.";
             }
@@ -1269,37 +1340,63 @@ namespace CameraViewer
         
         private void BtnQuality_Click(object sender, RoutedEventArgs e)
         {
-            // Alternar calidad
-            _globalStreamQuality = _globalStreamQuality == StreamQuality.Main 
-                ? StreamQuality.Sub 
-                : StreamQuality.Main;
-            
-            // Actualizar texto del botón
-            BtnQuality.Content = _globalStreamQuality == StreamQuality.Main ? "⚙️ HD" : "⚙️ SD";
-            BtnQuality.Background = new SolidColorBrush(_globalStreamQuality == StreamQuality.Main 
-                ? Color.FromRgb(155, 89, 182)   // Morado para HD
-                : Color.FromRgb(230, 126, 34)); // Naranja para SD
-            
-            // Reiniciar streams activos con nueva calidad
+            // Ciclo tri-estado: Auto (null, decide _qualityPolicy según nº de cámaras activas)
+            // → HD (override manual) → SD (override manual) → Auto.
+            _manualQualityOverride = _manualQualityOverride switch
+            {
+                null => StreamQuality.Main,
+                StreamQuality.Main => StreamQuality.Sub,
+                _ => null
+            };
+
+            string qualityLabel;
+            if (_manualQualityOverride == null)
+            {
+                BtnQuality.Content = "⚙️ Auto";
+                BtnQuality.Background = new SolidColorBrush(Color.FromRgb(52, 73, 94)); // Gris azulado
+
+                // En modo Auto, decir qué resolvió realmente — si no, el usuario no entiende por
+                // qué ve SD (p. ej. con varias cámaras activas en el grid).
+                int activeCount = _cameraViews.Count(v => !string.IsNullOrEmpty(v.Camera?.Name));
+                var resolved = _qualityPolicy.Resolve(activeCount, isPoppedOut: false, manualOverride: null);
+                qualityLabel = $"Auto ({(resolved == StreamQuality.Main ? "HD" : "SD")} — {activeCount} cámara(s))";
+            }
+            else if (_manualQualityOverride == StreamQuality.Main)
+            {
+                BtnQuality.Content = "⚙️ HD";
+                BtnQuality.Background = new SolidColorBrush(Color.FromRgb(155, 89, 182)); // Morado para HD
+                qualityLabel = "HD (Main Stream)";
+            }
+            else
+            {
+                BtnQuality.Content = "⚙️ SD";
+                BtnQuality.Background = new SolidColorBrush(Color.FromRgb(230, 126, 34)); // Naranja para SD
+                qualityLabel = "SD (Sub Stream)";
+            }
+
+            // Reiniciar streams activos con la nueva calidad/modo
             RestartActiveStreams();
-            
-            TxtStatus.Text = $"Quality changed to {(_globalStreamQuality == StreamQuality.Main ? "HD (Main Stream)" : "SD (Sub Stream)")}";
+
+            TxtStatus.Text = $"Quality changed to {qualityLabel}";
         }
-        
+
         private void RestartActiveStreams()
         {
-            var selectedCameras = LstCameras.SelectedItems.Cast<CameraInfo>().ToList();
-            
-            if (selectedCameras.Count == 0)
+            // Itera _cameraViews (lo que hay realmente en cada panel), no LstCameras.SelectedItems:
+            // si el usuario reacomodó paneles por drag & drop, reiniciar desde la selección de la
+            // lista perdía ese reacomodo. Cada vista conserva su celda.
+            var activeViews = _cameraViews
+                .Where(v => !string.IsNullOrEmpty(v.Camera?.Name))
+                .ToList();
+
+            if (activeViews.Count == 0)
                 return;
-            
-            // Detener todos
-            StopAllCameras();
-            
-            // Reiniciar con nueva calidad
-            for (int i = 0; i < selectedCameras.Count && i < _cameraViews.Count; i++)
+
+            foreach (var view in activeViews)
             {
-                StartCamera(_cameraViews[i], selectedCameras[i]);
+                var camera = view.Camera;
+                StopCamera(view);
+                StartCamera(view, camera, plannedActiveCount: activeViews.Count);
             }
         }
         
@@ -1367,8 +1464,13 @@ namespace CameraViewer
                         cameraView.MediaPlayer.Stop();
                         cameraView.CurrentMedia?.Dispose();
                         
-                        // Obtener la URL RTSP actual
-                        string rtspUrl = GetRtspUrl(cameraView.Camera);
+                        // Obtener la URL RTSP actual: usar la que ya está en vivo (cacheada en
+                        // StartCamera, sea custom/ONVIF o V380 directa) para grabar exactamente lo
+                        // que se estaba viendo, en vez de un GetRtspUrl duplicado con su propia
+                        // calidad global (que podía diferir silenciosamente de la del stream activo).
+                        string rtspUrl = cameraView.Camera.UseCustomRtspUrl && !string.IsNullOrEmpty(cameraView.Camera.CustomRtspUrl)
+                            ? cameraView.Camera.CustomRtspUrl
+                            : _urlBuilder.BuildDirectUrl(cameraView.Camera, cameraView.LastRequestedQuality ?? StreamQuality.Main);
                         
                         if (_libVLC == null)
                         {
@@ -1379,10 +1481,14 @@ namespace CameraViewer
                         // Crear nuevo media con opciones de grabación
                         var media = new Media(_libVLC, new Uri(rtspUrl));
                         
-                        // Agregar opciones de grabación usando duplicate para mostrar Y grabar
+                        // Agregar opciones de grabación usando duplicate para mostrar Y grabar.
+                        // Nota: NO se usa ":sout-keep" — esa opción le pide a VLC mantener viva la
+                        // cadena de sout entre medias, y como el MediaPlayer se reutiliza (solo se
+                        // hace Stop + nuevo Media al parar la grabación), eso podía dejar el stream
+                        // "en vivo" pasando por sout display + sout-mux-caching (1500ms por defecto)
+                        // incluso después de StopAllRecordings, como causa de latencia persistente.
                         string soutOption = $":sout=#duplicate{{dst=display,dst=std{{access=file,mux=mp4,dst={filePath}}}}}";
                         media.AddOption(soutOption);
-                        media.AddOption(":sout-keep");
                         
                         cameraView.CurrentMedia = media;
                         cameraView.MediaPlayer.Play(media);
@@ -1414,25 +1520,6 @@ namespace CameraViewer
                 MessageBox.Show($"Recording started for {successCount} camera(s)\n\nSaving to: {recordingsFolder}", 
                     "Recording Started", MessageBoxButton.OK, MessageBoxImage.Information);
             }
-        }
-        
-        private string GetRtspUrl(CameraInfo camera)
-        {
-            // Usar calidad global
-            int channel = (int)_globalStreamQuality; // 0 = main (HD), 1 = sub (SD)
-            
-            // Si la cámara tiene URL RTSP personalizada, usarla
-            if (camera.UseCustomRtspUrl && !string.IsNullOrEmpty(camera.CustomRtspUrl))
-            {
-                return camera.CustomRtspUrl;
-            }
-            
-            // Formato V380 por defecto
-            string credentials = string.IsNullOrEmpty(camera.RtspPassword) 
-                ? $"{camera.RtspUsername}:@" 
-                : $"{camera.RtspUsername}:{camera.RtspPassword}@";
-            
-            return $"rtsp://{credentials}{camera.IpAddress}/live/ch00_{channel}";
         }
         
         /// <summary>
@@ -2551,10 +2638,23 @@ namespace CameraViewer
             {
                 // Toggle mute state
                 cameraView.IsMuted = !cameraView.IsMuted;
-                
-                // Apply mute to MediaPlayer
-                cameraView.MediaPlayer.Mute = cameraView.IsMuted;
-                
+
+                if (!cameraView.IsMuted && !cameraView.MediaHasAudio)
+                {
+                    // El media activo se abrió con ":no-audio" (sin reloj maestro de audio, para
+                    // bajar latencia). Desmutear de verdad requiere reconectar esta celda con
+                    // audio habilitado — un simple MediaPlayer.Mute=false no alcanza porque no
+                    // hay pista de audio decodificándose.
+                    TxtStatus.Text = $"Habilitando audio para {cameraView.Camera?.Name ?? "camera"} (reconectando)...";
+                    if (cameraView.Camera != null)
+                        StartCamera(cameraView, cameraView.Camera);
+                }
+                else
+                {
+                    // Apply mute to MediaPlayer
+                    cameraView.MediaPlayer.Mute = cameraView.IsMuted;
+                }
+
                 // Update button appearance based on mute state
                 if (cameraView.IsMuted)
                 {
